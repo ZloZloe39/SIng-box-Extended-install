@@ -41,7 +41,7 @@ set -euo pipefail
 
 REPO="shtorm-7/sing-box-extended"
 API_URL="https://api.github.com/repos/${REPO}/releases/latest"
-FALLBACK_TAG="v1.14.3-extended-2.7.3"   # запасной тег, если GitHub API недоступен
+FALLBACK_TAG="v1.14.6-extended-2.7.4"   # запасной тег, если GitHub API недоступен
 RAW_URL="https://raw.githubusercontent.com/ZloZloe39/SIng-box-Extended-install/main/install.sh"
 
 BIN_DIR="/usr/local/bin"
@@ -110,19 +110,84 @@ download() { # download <url> <outfile>
 }
 
 # ---------------------------------------------------------------- версия
+RELEASE_JSON_FILE=""   # кэш JSON последнего релиза (скачивается один раз за запуск)
+trap 'rm -f "${RELEASE_JSON_FILE:-}"' EXIT
+
+fetch_release_json() { # скачивает ответ API в временный файл; кэш в RELEASE_JSON_FILE
+    [[ -n "${RELEASE_JSON_FILE}" && -s "${RELEASE_JSON_FILE}" ]] && return 0
+    have curl || return 1
+    local f
+    f="$(mktemp /tmp/sb-release.XXXXXX)" || return 1
+    if curl -fsSL --connect-timeout 15 \
+        -H 'User-Agent: sing-box-extended-installer' \
+        -o "${f}" "${API_URL}" 2>/dev/null; then
+        RELEASE_JSON_FILE="${f}"
+        return 0
+    fi
+    rm -f "${f}"
+    return 1
+}
+
+# get_latest_tag — результат в переменной LATEST_TAG.
+# Вызывается без подшела, чтобы кэш JSON (RELEASE_JSON_FILE) сохранялся между вызовами.
 get_latest_tag() {
     local tag=""
-    if have curl; then
-        tag=$(curl -fsSL --connect-timeout 15 \
-            -H 'User-Agent: sing-box-extended-installer' \
-            "${API_URL}" 2>/dev/null | grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' \
-            | head -n1 | sed 's/.*"\(.*\)"$/\1/') || true
+    if fetch_release_json && [[ -s "${RELEASE_JSON_FILE}" ]]; then
+        tag="$(grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' "${RELEASE_JSON_FILE}" \
+            | head -n1 | sed 's/.*"\(.*\)"$/\1/')" || true
     fi
     if [[ -z "${tag}" ]]; then
         note "GitHub API недоступен, использую известную версию: ${FALLBACK_TAG}"
         tag="${FALLBACK_TAG}"
     fi
-    echo "${tag}"
+    LATEST_TAG="${tag}"
+}
+
+# get_asset_digest <имя-ассета> -> "sha256:<hex>" или пустая строка.
+# GitHub API отдаёт поле digest для каждого ассета релиза — официальная контрольная сумма.
+# Весь JSON читается одной записью (RS="\f" — символ формы в JSON не встречается),
+# поэтому работает и с компактным, и с отформатированным ответом API.
+get_asset_digest() {
+    fetch_release_json || return 0
+    [[ -s "${RELEASE_JSON_FILE}" ]] || return 0
+    awk -v aname="$1" '
+        BEGIN { RS = "\f" }
+        {
+            esc = aname
+            gsub(/\./, "\\.", esc)
+            p = match($0, "\"name\"[ \t]*:[ \t]*\"" esc "\"")
+            if (p == 0) exit
+            tail = substr($0, p)
+            # первый "digest" после поля name принадлежит тому же объекту ассета
+            if (match(tail, /"digest"[ \t]*:[ \t]*"sha256:[0-9a-f]+"/)) {
+                m = substr(tail, RSTART, RLENGTH)
+                match(m, /sha256:[0-9a-f]+/)
+                print substr(m, RSTART, RLENGTH)
+            }
+        }' "${RELEASE_JSON_FILE}"
+}
+
+# verify_checksum <путь> <имя-ассета> -> 0 если всё ок (или проверка невозможна), 1 при несовпадении.
+verify_checksum() {
+    local path="$1" name="$2" expected actual
+    if ! have sha256sum; then
+        note "sha256sum не найден — пропускаю проверку контрольной суммы"
+        return 0
+    fi
+    expected="$(get_asset_digest "${name}")" || true
+    if [[ -z "${expected}" ]]; then
+        note "Контрольная сумма для ${name} не найдена в GitHub API — пропускаю проверку"
+        return 0
+    fi
+    actual="sha256:$(sha256sum "${path}" | awk '{print $1}')"
+    if [[ "${actual}" != "${expected}" ]]; then
+        echo -e "${RED}[-][${NC}] Контрольная сумма НЕ совпадает для ${name}!" >&2
+        echo "    ожидалось (GitHub): ${expected}" >&2
+        echo "    получено:           ${actual}" >&2
+        return 1
+    fi
+    info "Контрольная сумма OK (${actual})"
+    return 0
 }
 
 # ---------------------------------------------------------------- версии
@@ -169,6 +234,9 @@ install_binary() {
     tmp="$(mktemp -d /tmp/sing-box-ext.XXXXXX)"
 
     download "${url}" "${tmp}/${file}" || { rm -rf "${tmp}"; fail "Не удалось скачать: ${url}"; }
+    # сверка контрольной суммы с digest из GitHub API (официальный sha256 ассета)
+    verify_checksum "${tmp}/${file}" "${file}" \
+        || { rm -rf "${tmp}"; fail "Контрольная сумма не совпала — файл повреждён или подменён. Установка прервана."; }
     tar -xzf "${tmp}/${file}" -C "${tmp}" || { rm -rf "${tmp}"; fail "Не удалось распаковать архив"; }
 
     # ищем исполняемый файл sing-box в архиве (обычно лежит в корне)
@@ -334,7 +402,8 @@ do_install() {
     check_systemd
     handle_apt_package
     local tag arch installed
-    tag="$(get_latest_tag)"
+    get_latest_tag
+    tag="${LATEST_TAG}"
     arch="$(detect_arch)"
 
     # повторный запуск: если стоит новая версия — починка/синхронизация, иначе выходим
@@ -370,7 +439,8 @@ do_update() {
     check_systemd
     [[ -x "${BIN_PATH}" ]] || fail "sing-box не установлен, выполните сначала: $0 install"
     local tag arch cur
-    tag="$(get_latest_tag)"
+    get_latest_tag
+    tag="${LATEST_TAG}"
     if [[ -f "${VERSION_FILE}" ]]; then
         cur="$(<"${VERSION_FILE}")"
         if version_ge "${cur}" "${tag}"; then
